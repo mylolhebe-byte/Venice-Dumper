@@ -1,0 +1,381 @@
+--[[ VeniceDump v3 — run in-game with an executor
+     output: <workspace>/VeniceDump_<placeId>_<job>_<time>/
+       meta.json  manifest.jsonl  place/  map/  scripts/
+
+     v3: map dump goes through a fetched + patched SynSaveInstance so the
+         InstanceHandle inlining is disabled and handle resolution is guarded.
+         Native saveinstance is only used if preferNative = true. ]]
+
+local CONFIG = {
+    fakePlayer       = true,
+    fakeCharacter    = true,
+    waitForFake      = 3,
+    saveMap          = true,
+    placeFile        = true,
+    decompileScripts = true,
+    ignoreTiny       = true,
+    minChars         = 120,
+    maxScripts       = 5000,
+    yieldEvery       = 8,
+    cleanupFake      = true,
+    maxPath          = 230,
+
+    preferNative     = false,  -- true = trust the executor's saveinstance
+    stripCharacters  = true,   -- RemovePlayerCharacters (kills the fake rig in the dump)
+    showStatus       = false,  -- SSI's own progress prints
+    ssiCache         = "ssi_cache.luau",
+    ssiSources       = {
+        "https://raw.githubusercontent.com/rbxlx/UniversalSynSaveInstance/main/",
+        "https://codeberg.org/phoriah/UniversalSynSaveInstance/raw/branch/main/",
+        "https://raw.githubusercontent.com/externaldarkwolfx/unofficial-UniversalSynSaveInstance/main/",
+        "https://raw.githubusercontent.com/astralsc/UniversalSynSaveInstance/main/",
+        "https://raw.githubusercontent.com/verysigmapro/UniversalSynSaveInstance-With-Save-Terrain/refs/heads/main/",
+    },
+}
+
+local Players = game:GetService("Players")
+local Http    = game:GetService("HttpService")
+local env     = getfenv and getfenv() or _G
+
+local function log(...) print("[VeniceDump]", ...) end
+
+local stamp = os.date("%Y%m%d_%H%M%S")
+local job = (tostring(game.JobId or ""):gsub("[^%w]", "")):sub(1, 8)
+if job == "" then job = "local" end
+
+local root = ""
+if type(getworkspace) == "function" then
+    local ok, p = pcall(getworkspace)
+    if ok and type(p) == "string" and p ~= "" then
+        root = p:sub(-1) == "/" and p or (p .. "/")
+    end
+end
+
+local base = ("%sVeniceDump_%d_%s_%s/"):format(root, game.PlaceId, job, stamp)
+local stats = { written = 0, failed = 0 }
+local used = {}
+
+local function ensure(dir)
+    for i = 1, #dir do
+        if dir:sub(i, i) == "/" and i > 1 then
+            local part = dir:sub(1, i - 1)
+            if not isfolder(part) then pcall(makefolder, part) end
+        end
+    end
+    if not isfolder(dir) then pcall(makefolder, dir) end
+end
+
+local function unique(rel)
+    local n = used[rel] or 0
+    used[rel] = n + 1
+    if n == 0 then return rel end
+    local stem, ext = rel:match("^(.*)(%.[^./]+)$")
+    if not stem then stem, ext = rel, "" end
+    local cand = stem .. "_" .. (n + 1) .. ext
+    used[cand] = 1
+    return cand
+end
+
+local function save(rel, data)
+    local full = base .. rel
+    ensure(full:match("^(.*)/") or base)
+    local ok, err = pcall(writefile, full, data)
+    if ok then
+        stats.written = stats.written + 1
+        return full
+    end
+    stats.failed = stats.failed + 1
+    log("writefile failed:", full, err)
+end
+
+local function seg(s)
+    s = s:gsub("[^%w%-%._ ]", "_"):gsub("%s+", " ")
+    s = s:gsub("^ ", ""):gsub(" $", "")
+    if s == "" or s == "." or s == ".." then s = "x" .. s end
+    if #s > 48 then
+        local h = 5381
+        for i = 1, #s do h = (h * 33 + s:byte(i)) % 4294967296 end
+        s = s:sub(1, 36) .. "~" .. ("%08x"):format(h)
+    end
+    return s
+end
+
+local function safeRel(rel)
+    local parts = {}
+    for piece in rel:gmatch("[^/]+") do parts[#parts + 1] = seg(piece) end
+    local out = table.concat(parts, "/")
+    if #out <= CONFIG.maxPath then return unique(out) end
+    local h = 5381
+    for i = 1, #rel do h = (h * 33 + rel:byte(i)) % 4294967296 end
+    local tail = parts[#parts] or "file"
+    return unique(("_long/%08x_%s"):format(h, tail:sub(1, 40)))
+end
+
+local function httpGet(url)
+    local r = env.request or (syn and syn.request) or (http and http.request)
+    if type(r) == "function" then
+        local ok, res = pcall(r, { Url = url, Method = "GET" })
+        if ok and type(res) == "table" and type(res.Body) == "string" and #res.Body > 64 then
+            return res.Body
+        end
+    end
+    local g = env.gameHttpGet or game.HttpGet
+    if type(g) == "function" then
+        local ok, body = pcall(g, game, url)
+        if ok and type(body) == "string" and #body > 64 then return body end
+    end
+    local ok, body = pcall(function() return Http:HttpGet(url) end)
+    if ok and type(body) == "string" and #body > 64 then return body end
+end
+
+local function extFor(b)
+    local head = b:sub(1, 8)
+    if head:sub(1, 1) == "\31" and head:sub(2, 2) == "\139" then return ".rbxlx.gz" end
+    if head:find("<roblox!", 1, true) then return ".rbxl" end
+    if head:sub(1, 5) == "<?xml" or head:sub(1, 7) == "<roblox" then return ".rbxlx" end
+    return ".rbxlx"
+end
+
+-- SSI loader ----------------------------------------------------------------
+
+local function validSsi(src)
+    return type(src) == "string" and #src > 1000
+        and src:find("saveinstance", 1, true) ~= nil
+        and (src:find("return synsaveinstance", 1, true) ~= nil
+            or src:find("synsaveinstance(", 1, true) ~= nil)
+end
+
+local function patch(src)
+    local out, n = src:gsub("attributeRefsInline%s*=%s*OPTIONS%.Binary", "attributeRefsInline = false")
+    if n > 0 then return out, "inline-off" end
+
+    -- closing `end` must sit at a line start; allow indentation and a trailing comma
+    out, n = src:gsub(
+        "attributeRefOfHandle%s*=%s*function%s*%(%s*handle%s*%)(.-)\n[ \t]*end",
+        "attributeRefOfHandle = function(h) local ok, r = pcall(function() return h:Get() end) if not ok or not r then return nil end return refs[r] end"
+    )
+    if n > 0 then return out, "safe-ref" end
+
+    -- single-line definition
+    out, n = src:gsub(
+        "attributeRefOfHandle%s*=%s*function%s*%(%s*handle%s*%)([^\n]-)end",
+        "attributeRefOfHandle = function(h) local ok, r = pcall(function() return h:Get() end) if not ok or not r then return nil end return refs[r] end"
+    )
+    if n > 0 then return out, "safe-ref-1line" end
+
+    return src, nil
+end
+
+local function loadSaveInstance()
+    if CONFIG.preferNative and type(saveinstance) == "function" then
+        log("using native saveinstance")
+        return saveinstance
+    end
+
+    local cache = root .. CONFIG.ssiCache
+    local source
+    for _, b in ipairs(CONFIG.ssiSources) do
+        local body = httpGet(b .. "saveinstance.luau?v=" .. os.time() .. math.random(1, 1e6))
+        if validSsi(body) then source = body break end
+    end
+    if not source then
+        local ok, cached = pcall(readfile, cache)
+        if ok and validSsi(cached) then
+            source = cached
+            log("network failed — falling back to cached SSI")
+        end
+    end
+    if not source then return log("no SSI source and no valid cache") end
+    pcall(writefile, cache, source)
+
+    local patched, mode = patch(source)
+    if mode and validSsi(patched) then
+        log("SSI patch applied:", mode)
+    else
+        patched, mode = source, (mode and "reverted (patch broke entry point)" or nil)
+        if mode then log(mode) end
+    end
+
+    local loader = loadstring or load
+    if type(loader) ~= "function" then return log("no loadstring") end
+    local chunk, err = loader(patched, "saveinstance")
+    if not chunk then return log("loadstring failed:", err) end
+    local ok, run = pcall(chunk)
+    if not ok or type(run) ~= "function" then return log("SSI did not return a function:", run) end
+    return run
+end
+
+-- steps ---------------------------------------------------------------------
+
+local function dumpPlace()
+    for _, url in ipairs({
+        ("https://assetdelivery.roblox.com/v1/asset/?id=%d&version=%d"):format(game.PlaceId, game.PlaceVersion),
+        ("https://assetdelivery.roblox.com/v1/asset/?id=%d"):format(game.PlaceId),
+    }) do
+        local body = httpGet(url)
+        if body then
+            local path = save("place/place" .. extFor(body), body)
+            if path then log("place saved:", path) end
+            return
+        end
+    end
+    log("place fetch failed — private place, or no request()/HttpGet")
+end
+
+local function dumpMap()
+    ensure(base .. "map/")
+    local run = loadSaveInstance()
+    if not run then return log("map dump skipped — no saveinstance available") end
+
+    local function attempt(name)
+        return pcall(run, {
+            FileName = name,
+            FilePath = base .. "map/",
+            ShowStatus = CONFIG.showStatus,
+            Binary = false,
+            XML = true,
+            Save_Place = true,
+            Save_Player = true,
+            Save_Stats = true,
+            Save_Scripts = true,
+            Decompile_Scripts = false,
+            Ignore_Default_Props = true,
+            Isolate_Stats = true,
+            RemovePlayerCharacters = CONFIG.stripCharacters,
+        })
+    end
+
+    local ok, err = attempt("map")
+    if not ok then
+        log("map dump failed:", err, "— retrying")
+        task.wait(1)
+        ok, err = attempt("map_retry_" .. os.time())
+    end
+    log(ok and "map saved" or ("map dump failed definitively: " .. tostring(err)))
+end
+
+local function substantive(src)
+    local n = 0
+    for line in src:gmatch("[^\r\n]+") do
+        local t = line:match("^%s*(.-)%s*$")
+        if t ~= "" and t:sub(1, 2) ~= "--" then
+            n = n + #t
+            if n >= CONFIG.minChars then return true end
+        end
+    end
+    return false
+end
+
+local function tryDecompile(s)
+    local ok, src = pcall(decompile, s)
+    if ok and type(src) == "string" and src ~= "" then return src end
+    local okbc, bc = pcall(getscriptbytecode, s)
+    if okbc and bc then
+        local ok2, src2 = pcall(decompile, bc)
+        if ok2 and type(src2) == "string" and src2 ~= "" then return src2 end
+    end
+end
+
+local function dumpScripts()
+    if type(getscriptbytecode) ~= "function" then return log("executor lacks getscriptbytecode") end
+    local seen, list = {}, {}
+    local function walk(inst)
+        if not inst or seen[inst] then return end
+        seen[inst] = true
+        local c = inst.ClassName
+        if c == "LocalScript" or c == "ModuleScript" or c == "Script" then
+            list[#list + 1] = inst
+        end
+        local ok, kids = pcall(inst.GetChildren, inst)
+        if ok then for _, ch in ipairs(kids) do walk(ch) end end
+    end
+    walk(game)
+    if type(getnilinstances) == "function" then
+        local ok, extras = pcall(getnilinstances)
+        if ok then for _, v in ipairs(extras) do walk(v) end end
+    end
+    table.sort(list, function(a, b)
+        local an = select(2, pcall(a.GetFullName, a)) or a.Name
+        local bn = select(2, pcall(b.GetFullName, b)) or b.Name
+        return an < bn
+    end)
+    log("scripts found:", #list)
+
+    local manifest = {}
+    for i, s in ipairs(list) do
+        if i > CONFIG.maxScripts then log("maxScripts cap hit at", i); break end
+        local full = select(2, pcall(s.GetFullName, s)) or s.Name
+        local src = tryDecompile(s)
+        if src and (not CONFIG.ignoreTiny or substantive(src)) then
+            local rel = safeRel((full:gsub("%.", "/")) .. "." .. s.ClassName .. ".lua")
+            if save("scripts/" .. rel, src) then
+                manifest[#manifest + 1] = ("%s\t%s"):format(rel, full)
+            end
+        end
+        if i % CONFIG.yieldEvery == 0 then
+            log("pass", i, "/", #list, "written", stats.written, "failed", stats.failed)
+            task.wait()
+        end
+    end
+    if #manifest > 0 then save("manifest.jsonl", table.concat(manifest, "\n")) end
+    log("script pass done")
+end
+
+local function fakePlayer()
+    local p = Instance.new("Player")
+    p.Name, p.DisplayName, p.UserId, p.AccountAge = "Venice_Fake", "Venice_Fake", 1, 0
+    p.Parent = Players
+    task.wait()
+    if CONFIG.fakeCharacter then
+        local m = Instance.new("Model")
+        m.Name = p.Name
+        local r = Instance.new("Part")
+        r.Name, r.Size, r.Transparency, r.CanCollide = "HumanoidRootPart", Vector3.new(2, 2, 1), 1, false
+        r.Parent = m
+        for _, n in ipairs({ "Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg" }) do
+            local part = Instance.new("Part")
+            part.Name, part.Size, part.Transparency = n, Vector3.new(1, 1, 1), 1
+            part.Parent = m
+        end
+        local hum = Instance.new("Humanoid")
+        hum.Parent = m
+        r.CFrame = CFrame.new(0, 5, 0)
+        m.PrimaryPart = r
+        m.Parent = workspace
+        p.Character = m
+        task.wait()
+        log("fake rig built")
+    end
+    return p
+end
+
+-- run -----------------------------------------------------------------------
+log("base:", base)
+ensure(base)
+
+local exName = "unknown"
+if type(identifyexecutor) == "function" then
+    local ok, n = pcall(identifyexecutor)
+    if ok and type(n) == "string" then exName = n end
+end
+
+save("meta.json", Http:JSONEncode({
+    placeId = game.PlaceId, placeVersion = game.PlaceVersion, jobId = game.JobId,
+    name = game.Name, creatorId = game.CreatorId, creatorType = tostring(game.CreatorType),
+    executor = exName, startedAt = stamp, ssiNative = CONFIG.preferNative,
+}))
+
+local fake
+if CONFIG.fakePlayer then
+    fake = fakePlayer()
+    task.wait(CONFIG.waitForFake)
+end
+if CONFIG.placeFile then pcall(dumpPlace) end
+if CONFIG.saveMap then pcall(dumpMap) end
+if CONFIG.decompileScripts then pcall(dumpScripts) end
+if fake and CONFIG.cleanupFake then
+    if fake.Character then pcall(fake.Character.Destroy, fake.Character) end
+    pcall(fake.Destroy, fake)
+end
+
+log("done ->", base, "| files:", stats.written, "failed:", stats.failed)
